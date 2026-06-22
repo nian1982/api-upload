@@ -33,6 +33,7 @@ def _result_to_dict(r) -> dict:
         "fecha": r.fecha,
         "uploaded_at": r.uploaded_at.isoformat() if r.uploaded_at else None,
         "error": r.error,
+        "error_code": r.error_code,
     }
 
 
@@ -147,7 +148,7 @@ class UploadOrchestrator:
         extension = _get_extension(file.filename or "")
         date_compressed = fecha.replace("-", "")
         hour = datetime.now().strftime("%H")
-        upload_path = f"/upload/{tipo_archivo}/{date_compressed}/{hour}/{file.filename}"
+        upload_path = f"{self._service._upload_dir.rstrip('/')}/{tipo_archivo}/{date_compressed}/{hour}/{file.filename}"
         return AsyncUploadResponse(
             task_id=task_id,
             status="queued",
@@ -172,7 +173,7 @@ class UploadOrchestrator:
         channel: str,
         state_key: str,
     ) -> None:
-        service = UploadService(self._sftp)
+        service = UploadService(self._sftp, settings=self._service._settings)
 
         def progress(sent: int, total: int) -> None:
             pct = (sent / total * 100) if total else 0
@@ -202,11 +203,11 @@ class UploadOrchestrator:
             }, ttl=STATE_TTL)
 
         except UploadError as e:
-            self._publisher.publish(channel, {"type": "error", "error": e.message})
-            self._state_repo.save(state_key, {"status": "error", "error": e.message}, ttl=STATE_TTL)
+            self._publisher.publish(channel, {"type": "error", "error": e.message, "error_code": e.code})
+            self._state_repo.save(state_key, {"status": "error", "error": e.message, "error_code": e.code}, ttl=STATE_TTL)
         except Exception as e:
-            self._publisher.publish(channel, {"type": "error", "error": str(e)})
-            self._state_repo.save(state_key, {"status": "error", "error": str(e)}, ttl=STATE_TTL)
+            self._publisher.publish(channel, {"type": "error", "error": str(e), "error_code": "UPLOAD_ERROR"})
+            self._state_repo.save(state_key, {"status": "error", "error": str(e), "error_code": "UPLOAD_ERROR"}, ttl=STATE_TTL)
         finally:
             _cleanup_temp(file_path)
 

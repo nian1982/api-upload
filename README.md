@@ -10,6 +10,7 @@ Usa los módulos `solid/` sin modificarlos (Clean Code + SOLID).
 - [Arquitectura general](#arquitectura-general)
 - [Módulos de solid que usa la API](#módulos-de-solid-que-usa-la-api)
 - [Flujo de cada operación](#flujo-de-cada-operación)
+- [Sync vs Async](#sync-vs-async)
 - [Requisitos](#requisitos)
 - [Ejecutar API](#ejecutar-api)
 - [Ejecutar frontend](#ejecutar-frontend)
@@ -25,10 +26,10 @@ Usa los módulos `solid/` sin modificarlos (Clean Code + SOLID).
 ## Arquitectura general
 
 ```
-┌──────────────┐     HTTP/WS      ┌──────────────────┐
-│  upload_front │ ──────────────→ │   upload_api      │
-│  (estático)    │ ←────────────── │   (FastAPI)       │
-│  puerto 3000   │                 │   puerto 8000     │
+┌──────────────┐     HTTP/WS       ┌──────────────────┐
+│  upload_front│ ──────────────→   │   upload_api     │
+│  (estático)  │ ←──────────────   │   (FastAPI)      │
+│  puerto 3000 │                   │   puerto 8000    │
 └──────────────┘                   └────────┬─────────┘
                                             │
                           ┌─────────────────┼─────────────────┐
@@ -151,6 +152,66 @@ Cliente ──GET──→ /health ──→ {"status": "ok"}
 
 ---
 
+## Sync vs Async
+
+### Sync (`POST /upload`)
+
+```
+Request → valida → stream directo a SFTP → response
+         └─────────── todo en secuencia ───────────┘
+```
+
+| Aspecto | Comportamiento |
+|---|---|
+| **Request HTTP** | Bloquea hasta que el archivo está en el SFTP |
+| **Disco** | Cero — `UploadFile.file` (BinaryIO) va directo a SFTP |
+| **Rendimiento** | Máximo — una sola lectura, una sola escritura |
+| **Redis** | No necesita |
+| **Progreso** | No hay — el cliente espera y recibe el resultado al final |
+| **Cuándo usarlo** | Archivos chicos (<100MB), scripts internos, LAN, donde el cliente pueda esperar |
+
+### Async (`POST /upload/async` + `WS /upload/{task_id}/ws`)
+
+```
+Request → valida → guarda temp → Redis → responde al toque
+                                           │
+         ┌──────────────────────────────────┘
+         ▼  Background worker (hilo aparte)
+         lee temp → stream a SFTP → publica progreso a Redis
+                                      │
+                                      ▼
+                               WebSocket → cliente
+```
+
+| Aspecto | Comportamiento |
+|---|---|
+| **Request HTTP** | Vuelve al toque (milisegundos) — el upload sigue en background |
+| **Disco** | 1 escritura (HTTP→temp) + 1 lectura (temp→SFTP) |
+| **Rendimiento** | ~igual o ~2-5% más lento por el temp file |
+| **Redis** | Necesario — pub/sub para progreso y persistencia de estado |
+| **Progreso** | Tiempo real vía WebSocket (barra, %, MB/s) |
+| **Cuándo usarlo** | Archivos grandes (>100MB), UI web, clients que no deben esperar, necesitan barra de progreso |
+
+### Comparación directa
+
+| | Sync | Async |
+|---|---|---|
+| **Tiempo que tarda el upload** | Igual (~3.2s para 423MB) | Igual o ~0.1s más |
+| **Tiempo que espera el cliente** | 3.2s | 5ms |
+| **I/O total** | 1 lectura + 1 escritura SFTP | 1 escritura disco + 1 lectura disco + 1 escritura SFTP |
+| **Barra de progreso** | ❌ | ✅ |
+| **Redis** | ❌ | ✅ |
+| **Complejidad** | Mínima | Media (temp file, worker, Redis, WS) |
+| **Mejor para** | Automatización, scripts, sync | UI web, usuarios, archivos grandes |
+
+### En resumen
+
+- **Sync es más rápido en tiempo total real** (sin I/O extra de disco). Usalo desde scripts, CLIs, integraciones internas.
+- **Async es más rápido para el usuario** (responde al toque). Usalo desde frontend web, donde el usuario necesita feedback visual y no puede esperar.
+- La diferencia de rendimiento bruto es mínima (~2-5%). La decisión no es de velocidad, es de **experiencia de usuario**.
+
+---
+
 ## Requisitos
 
 | Servicio | Puerto | Necesario para |
@@ -167,6 +228,15 @@ docker run -d --name sftp_local -p 4223:22 atmoz/sftp \
 ```
 
 ---
+
+## Instalar dependencias
+
+```bash
+pip install -r upload_api/requirements.txt --break-system-packages
+```
+
+> El flag `--break-system-packages` es necesario en sistemas con PEP 668.
+> Si usas un virtualenv, no hace falta.
 
 ## Ejecutar API
 
@@ -266,6 +336,24 @@ asyncio.run(listen())
 "
 ```
 
+### Login
+```bash
+# 1. Obtener token (ROPC flow)
+TOKEN=$(curl -s -X POST http://localhost:8080/realms/myrealm/protocol/openid-connect/token \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -d "client_id=api-load-files" \
+  -d "username=nelson" \
+  -d "password=8203" \
+  -d "grant_type=password" | python3 -c "import sys,json; print(json.load(sys.stdin)['access_token'])")
+
+# 2. Subir archivo con ese token
+curl -s -X POST http://localhost:8000/upload \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "file=@/home/nian/Downloads/cm-rec/SR2104000_RPT_REPOSITORIOADMIN_SIGLA_20260515124939.csv" \
+  -F "tipo_archivo=REPOSITORIO" \
+  -F "fecha=2026-06-21"
+```
+
 ### Swagger UI
 
 ```
@@ -354,10 +442,8 @@ uvicorn[standard]
 redis
 python-dotenv
 pydantic-settings
-```
-
-Instalar:
-
-```bash
-pip install -r upload_api/requirements.txt
+python-jose[cryptography]
+requests
+httpx
+slowapi
 ```

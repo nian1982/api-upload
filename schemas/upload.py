@@ -17,6 +17,7 @@ class UploadResponse(BaseModel):
     fecha: str
     uploaded_at: Optional[str] = None
     error: Optional[str] = None
+    error_code: Optional[str] = None
 
 
 class AsyncUploadResponse(BaseModel):
@@ -48,3 +49,4 @@ class WsMessage(BaseModel):
     upload_path: str = ""
     file_name: str = ""
     error: str = ""
+    error_code: str = ""
